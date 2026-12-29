@@ -1,0 +1,153 @@
+name: Publish
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Read version from pom.xml
+        id: version
+        run: |
+          VERSION=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Version from pom.xml: $VERSION"
+
+      - name: Check plugin.yml version matches pom.xml
+        run: |
+          POM_VERSION="${{ steps.version.outputs.value }}"
+          PLUGIN_VERSION=$(grep -E '^version:' src/main/resources/plugin.yml | head -n1 | awk '{print $2}' | tr -d "\"'")
+          if [ -z "$PLUGIN_VERSION" ]; then
+            echo "::error::No top-level 'version:' field found in src/main/resources/plugin.yml."
+            exit 1
+          fi
+          if [ "$POM_VERSION" != "$PLUGIN_VERSION" ]; then
+            echo "::error::Version mismatch: pom.xml says '$POM_VERSION' but plugin.yml says '$PLUGIN_VERSION'."
+            exit 1
+          fi
+          echo "Versions match: $POM_VERSION"
+
+      - name: Pre-flight checks (fail if version already exists)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+          MODRINTH_PROJECT_ID: ${{ secrets.MODRINTH_PROJECT_ID }}
+          HANGAR_SLUG: ${{ secrets.HANGAR_SLUG }}
+        run: |
+          VERSION="${{ steps.version.outputs.value }}"
+          FAIL=0
+
+          if git rev-parse -q --verify "refs/tags/$VERSION" > /dev/null; then
+            echo "::error::Git tag '$VERSION' already exists - bump the version in pom.xml."
+            FAIL=1
+          fi
+
+          if gh release view "$VERSION" > /dev/null 2>&1; then
+            echo "::error::GitHub Release '$VERSION' already exists - bump the version in pom.xml."
+            FAIL=1
+          fi
+
+          if ! MODRINTH_JSON=$(curl -sf -H "Authorization: $MODRINTH_TOKEN" "https://api.modrinth.com/v2/project/$MODRINTH_PROJECT_ID/version"); then
+            echo "::error::Could not check Modrinth - set MODRINTH_TOKEN and MODRINTH_PROJECT_ID, and make sure the project exists."
+            FAIL=1
+          elif echo "$MODRINTH_JSON" | jq -e --arg v "$VERSION" 'any(.[]; .version_number == $v)' > /dev/null; then
+            echo "::error::Modrinth project already has version '$VERSION'."
+            FAIL=1
+          fi
+
+          if ! HANGAR_JSON=$(curl -sf "https://hangar.papermc.io/api/v1/projects/$HANGAR_SLUG/versions"); then
+            echo "::error::Could not check Hangar - set HANGAR_SLUG, and make sure the project exists and is public."
+            FAIL=1
+          elif echo "$HANGAR_JSON" | jq -e --arg v "$VERSION" 'any(.result[]; .name == $v)' > /dev/null; then
+            echo "::error::Hangar project already has version '$VERSION'."
+            FAIL=1
+          fi
+
+          if [ "$FAIL" -ne 0 ]; then
+            exit 1
+          fi
+          echo "Version '$VERSION' is free on GitHub, Modrinth and Hangar."
+
+      - name: Generate changelog
+        id: changelog
+        run: |
+          LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          if [ -n "$LAST_TAG" ]; then
+            RANGE="${LAST_TAG}..HEAD"
+          else
+            RANGE=""
+          fi
+          NOTES=$(git log $RANGE --no-merges --pretty=format:"- %s (%h)")
+          if [ -z "$NOTES" ]; then
+            NOTES="No changes since ${LAST_TAG:-the start of the repository}."
+          fi
+          {
+            echo "## What's Changed"
+            echo
+            echo "$NOTES"
+          } > release-notes.md
+          {
+            echo "text<<EOF_CHANGELOG"
+            cat release-notes.md
+            echo "EOF_CHANGELOG"
+          } >> "$GITHUB_OUTPUT"
+          cat release-notes.md
+
+      - name: Build with Maven
+        run: |
+          mvn -B package
+          test -f "target/PearlStasisFix-${{ steps.version.outputs.value }}.jar"
+
+      - name: Publish to Modrinth
+        uses: cloudnode-pro/modrinth-publish@v2
+        with:
+          token: ${{ secrets.MODRINTH_TOKEN }}
+          project: ${{ secrets.MODRINTH_PROJECT_ID }}
+          version: ${{ steps.version.outputs.value }}
+          changelog: ${{ steps.changelog.outputs.text }}
+          loaders: folia
+          game-versions: '>=1.20.6'
+          environment: server_only
+          files: target/PearlStasisFix-${{ steps.version.outputs.value }}.jar
+
+      - name: Publish to Hangar
+        uses: HMLabs-Gaming/Hangar-Publish@v2.3.1
+        with:
+          api_token: ${{ secrets.HANGAR_TOKEN }}
+          slug: ${{ secrets.HANGAR_SLUG }}
+          version: ${{ steps.version.outputs.value }}
+          channel: Release
+          description: ${{ steps.changelog.outputs.text }}
+          files: |
+            [{"path": "target/PearlStasisFix-${{ steps.version.outputs.value }}.jar", "platforms": ["PAPER"]}]
+          platform_dependencies: |
+            {"PAPER": [">=1.20.6"]}
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.version.outputs.value }}" \
+            "target/PearlStasisFix-${{ steps.version.outputs.value }}.jar" \
+            --title "${{ steps.version.outputs.value }}" \
+            --notes-file release-notes.md

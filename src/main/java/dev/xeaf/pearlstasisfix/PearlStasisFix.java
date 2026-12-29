@@ -7,6 +7,7 @@ import org.bukkit.NamespacedKey;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
+import org.bukkit.block.data.Waterlogged;
 import org.bukkit.block.data.type.BubbleColumn;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
@@ -22,6 +23,7 @@ import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityPickupItemEvent;
 import org.bukkit.event.entity.ProjectileLaunchEvent;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.event.world.ChunkLoadEvent;
 import org.bukkit.event.world.WorldLoadEvent;
@@ -52,11 +54,12 @@ public class PearlStasisFix extends JavaPlugin implements Listener {
 
     private final ConcurrentHashMap<UUID, Entity> activeStasis = new ConcurrentHashMap<>();
 
-    // Counts, per player, how many of their in-flight pearls are currently "armed"
-    // (already inside a stasis medium, being tracked toward becoming a dummy but not
-    // resolved yet). Used to suppress vanilla's own teleport-on-hit so it doesn't fire
-    // a moment before/alongside our own logic - see onPearlTeleport() below.
-    private final ConcurrentHashMap<UUID, Integer> armedPearlCounts = new ConcurrentHashMap<>();
+    // Per player, the set of their in-flight pearls that are currently "armed" (already
+    // inside a stasis medium, being tracked toward becoming a dummy but not resolved yet).
+    // Used to suppress vanilla's own teleport-on-hit so it doesn't fire a moment
+    // before/alongside our own logic - see onPearlTeleport() below. Keyed per pearl id so
+    // cleanup is idempotent and can never double-decrement or leak.
+    private final ConcurrentHashMap<UUID, Set<UUID>> armedPearlIds = new ConcurrentHashMap<>();
 
     private NamespacedKey markerKey;
     private NamespacedKey ownerKey;
@@ -503,16 +506,26 @@ public class PearlStasisFix extends JavaPlugin implements Listener {
         // arc, because the column launches the pearl several blocks above the water.
         final Location[] surface = {null};
         final int[] fallTicks = {0};
+        // Last sampled position of the pearl, so that if vanilla consumes it on impact
+        // (e.g. it hits the ocean floor or the bottom of a honey shaft before our own lock
+        // logic fires) we can still park a dummy where it actually was instead of losing it.
+        final Location[] lastLoc = {null};
 
 
         pearl.getScheduler().runAtFixedRate(this, (task) -> {
             if (!pearl.isValid()) {
-                if (armed.get()) decrementArmed(player.getUniqueId());
+                // The pearl is gone (vanilla consumed it on impact, or it was otherwise
+                // removed). If it was armed, resolve it into a stasis dummy at its last
+                // known position so the throw isn't silently wasted; otherwise just stop.
+                if (armed.get()) {
+                    createStasisDummy(player, pearl, lastLoc[0] != null ? lastLoc[0] : pearl.getLocation());
+                }
                 task.cancel();
                 return;
             }
 
             Location loc = pearl.getLocation();
+            lastLoc[0] = loc;
 
             if (!armed.get()) {
                 // Count CONSECUTIVE ticks in a medium; leaving it resets the count, so a
@@ -526,7 +539,7 @@ public class PearlStasisFix extends JavaPlugin implements Listener {
                 dwell[0]++;
                 if (dwell[0] >= required) {
                     armed.set(true);
-                    incrementArmed(player.getUniqueId());
+                    markArmed(player.getUniqueId(), pearl.getUniqueId());
                     lastY[0] = loc.getY();
                     peak[0] = loc.clone();
                     if (isFluidColumn(loc.getBlock())) surface[0] = loc.clone();
@@ -581,12 +594,19 @@ public class PearlStasisFix extends JavaPlugin implements Listener {
         }, null, 1L, 1L);
     }
 
-    private void incrementArmed(UUID playerId) {
-        armedPearlCounts.merge(playerId, 1, Integer::sum);
+    private void markArmed(UUID playerId, UUID pearlId) {
+        armedPearlIds.computeIfAbsent(playerId, id -> ConcurrentHashMap.newKeySet()).add(pearlId);
     }
 
-    private void decrementArmed(UUID playerId) {
-        armedPearlCounts.computeIfPresent(playerId, (id, count) -> count <= 1 ? null : count - 1);
+    private void clearArmed(UUID playerId, UUID pearlId) {
+        armedPearlIds.computeIfPresent(playerId, (id, pearls) -> {
+            pearls.remove(pearlId);
+            return pearls.isEmpty() ? null : pearls;
+        });
+    }
+
+    private void clearPlayerArmed(UUID playerId) {
+        armedPearlIds.remove(playerId);
     }
 
     /**
@@ -604,21 +624,46 @@ public class PearlStasisFix extends JavaPlugin implements Listener {
     @EventHandler
     public void onPearlTeleport(PlayerTeleportEvent event) {
         if (event.getCause() != PlayerTeleportEvent.TeleportCause.ENDER_PEARL) return;
-        if (armedPearlCounts.containsKey(event.getPlayer().getUniqueId())) {
+        if (armedPearlIds.containsKey(event.getPlayer().getUniqueId())) {
             event.setCancelled(true);
         }
     }
 
+    // If a player logs out while one of their pearls is still armed/in flight, drop their
+    // entry so the suppression map can't leak. The pearl entity itself is cleaned up by the
+    // server; our tracking task will resolve it (dummy or not) on its next poll.
+    @EventHandler
+    public void onPlayerQuit(PlayerQuitEvent event) {
+        clearPlayerArmed(event.getPlayer().getUniqueId());
+    }
+
     /**
-     * True for water and bubble-column blocks. Only used AFTER a pearl is already armed
-     * (i.e. confirmed to be in a real chamber), to tell "still in the chamber's water"
-     * from "has left it" - it is deliberately NOT used to decide whether to arm, since
-     * plain water is not a stasis medium.
+     * True for any block that counts as "water" for stasis geometry. Only used AFTER a
+     * pearl is already armed (i.e. confirmed to be in a real chamber), to tell "still in
+     * the chamber's water" from "has left it" - it is deliberately NOT used to decide
+     * whether to arm, since plain water is not a stasis medium.
      */
     private boolean isFluidColumn(Block block) {
-        Material type = block.getType();
-        return type == Material.BUBBLE_COLUMN || type == Material.WATER;
+        return isWaterLike(block);
     }
+
+    /**
+     * A block counts as water for stasis geometry if it is plain water, a bubble column, a
+     * waterlogged block (slab/stair/fence/etc. sitting in water), or a common aquatic plant
+     * that grows in water. Counting those keeps the surface scan in topOfFluidColumn() from
+     * stopping a block early on decorative or waterlogged blocks that interrupt an otherwise
+     * continuous water column - which is what used to park the dummy below the real surface.
+     */
+    private boolean isWaterLike(Block block) {
+        Material type = block.getType();
+        if (type == Material.WATER || type == Material.BUBBLE_COLUMN) return true;
+        if (block.getBlockData() instanceof Waterlogged) return true;
+        return AQUATIC_PLANTS.contains(type);
+    }
+
+    private static final Set<Material> AQUATIC_PLANTS = Set.of(
+            Material.KELP, Material.SEAGRASS
+    );
 
     /**
      * Walks up from a point inside a water/bubble column to the topmost water block of
@@ -639,6 +684,13 @@ public class PearlStasisFix extends JavaPlugin implements Listener {
     private int requiredMediumTicks(Block block) {
         int required = Integer.MAX_VALUE;
         if (detectBubbleColumns && isUpwardBubbleColumn(block)) {
+            required = minTicksBubbleColumn;
+        }
+        // A pearl sitting in plain water directly above an upward bubble column is still
+        // effectively "in" the column (e.g. the open water at the top of a short column).
+        // Arming it on the bubble-column threshold means a fast pearl that crosses a short
+        // column in only a tick or two is not missed.
+        if (detectBubbleColumns && isWaterLike(block) && isUpwardBubbleColumn(block.getRelative(BlockFace.DOWN))) {
             required = minTicksBubbleColumn;
         }
         if (!touchMediums.isEmpty() && isTouchingMedium(block)) {
@@ -680,30 +732,37 @@ public class PearlStasisFix extends JavaPlugin implements Listener {
         anchorLoc.setZ(anchorLoc.getBlockZ() + 0.5);
 
         UUID playerId = player.getUniqueId();
+        UUID pearlId = realPearl.getUniqueId();
 
         // Keep the stasis chunk (and chunk-radius chunks around it) loaded. This uses
         // World#addPluginChunkTicket by coordinates, so it doesn't force a synchronous
         // chunk load on this thread the way Location#getChunk() would.
         acquireTicketArea(playerId, anchorLoc);
 
+        // Remove the thrown pearl NOW, on this (entity scheduler) thread, before deferring
+        // the dummy spawn. Otherwise the real pearl stays alive for a tick or more alongside
+        // the dummy being created, and can still trigger vanilla's own teleport-on-hit - the
+        // duplicate-pearl bug. remove() is a safe no-op if the pearl was already consumed.
+        realPearl.remove();
+
         Bukkit.getRegionScheduler().execute(this, anchorLoc, () -> {
-            Item dummy = anchorLoc.getWorld().dropItem(anchorLoc, new ItemStack(Material.ENDER_PEARL));
-            configureDummy(dummy, playerId);
+            try {
+                Item dummy = anchorLoc.getWorld().dropItem(anchorLoc, new ItemStack(Material.ENDER_PEARL));
+                configureDummy(dummy, playerId);
 
-            activeStasis.put(playerId, dummy);
-            persistStasisRecord(playerId, anchorLoc);
-            realPearl.remove();
-            // Only NOW is it safe to stop suppressing vanilla's teleport-on-hit for this
-            // player - the real pearl that could still trigger it is actually gone. This
-            // execute() call runs on a later tick than the code that decided to call
-            // createStasisDummy() in the first place, so decrementing any earlier would
-            // leave a window where the (still-alive) real pearl sitting right against the
-            // trigger block could slip a vanilla teleport past our own suppression - the
-            // exact cause of the duplicate-pearl bug.
-            decrementArmed(playerId);
+                activeStasis.put(playerId, dummy);
+                persistStasisRecord(playerId, anchorLoc);
 
-            monitorStasisTrigger(playerId, dummy, anchorLoc);
-            pinDummyInPlace(dummy, anchorLoc);
+                monitorStasisTrigger(playerId, dummy, anchorLoc);
+                pinDummyInPlace(dummy, anchorLoc);
+            } catch (Exception ex) {
+                getLogger().warning("Could not spawn the stasis dummy for " + playerId + ": " + ex);
+            } finally {
+                // Only now is it safe to stop suppressing vanilla's teleport-on-hit for this
+                // player - the real pearl that could still trigger it is gone. Done in a
+                // finally block so a spawn failure can't leave the suppression map leaked.
+                clearArmed(playerId, pearlId);
+            }
         });
     }
 
